@@ -1,0 +1,50 @@
+[device]
+codename = "r9q2"
+brand = "Samsung"
+model = "Galaxy S21 FE 5G"
+ab = false
+recovery_size = 100663296
+soc = { hans = "骁龙®888移动平台", hant = "Snapdragon® 888 行動平台", en = "Snapdragon® 888 Mobile Platform" }
+os_version_prop = "ro.build.display.id"
+lang = "en-US"
+product = "SM-G990B2"
+drop = ["twres/", "res/images/"]
+
+[display]
+width = 1080
+height = 2340
+density = 480
+diagonal = 6.4
+corner_radius = 108
+
+[modules]
+# "vendor_boot" maps strictly to /lib/modules inside the recovery ramdisk (never probes /vendor)
+sources = ["vendor_boot"]
+load = ["snvm"]
+
+[backup]
+efs = ["efs", "sec_efs", "modemst1", "modemst2", "fsg", "fsc"]
+
+[haptics]
+strength = { lightest = 0.2, strongest = 1.0 }
+
+[haptics.timed]
+duration = "/sys/class/timed_output/vibrator/enable"
+intensity = "/sys/class/timed_output/vibrator/intensity"
+intensity_max = 10000
+click = 30
+ticks = 12
+
+[wipe]
+logs = [
+    "/data/log",
+    "/data/vendor/log",
+    "/data/vendor/tombstones",
+    "/data/vendor/wifi",
+]
+
+[[owners]]
+user = "system"
+group = "system"
+mode = 0o660
+paths = ["/dev/k250a"]
