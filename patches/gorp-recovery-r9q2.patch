@@ -1,0 +1,528 @@
+diff --git a/crates/gorp-pack/src/main.rs b/crates/gorp-pack/src/main.rs
+index 387970b..f70d2af 100644
+--- a/crates/gorp-pack/src/main.rs
++++ b/crates/gorp-pack/src/main.rs
+@@ -237,7 +237,13 @@ fn main() -> Result<()> {
+             }
+             for file in &add_files {
+                 let (host, into) = file.split_once('=').with_context(|| format!("{file} is not host=path"))?;
+-                rd.add(into.trim_start_matches('/'), 0o644, read(&PathBuf::from(host))?)?;
++                let target = into.trim_start_matches('/');
++                let data = read(&PathBuf::from(host))?;
++                if rd.find(target).is_some() {
++                    rd.replace(target, data)?;
++                } else {
++                    rd.add(target, 0o644, data)?;
++                }
+             }
+             // On an unlocked device adbd keeps root when ro.secure is 0 and
+             // lets any computer in without authorization when ro.adb.secure is
+@@ -254,13 +260,25 @@ fn main() -> Result<()> {
+             // system's as it starts, which init allows only while they are
+             // unset. A stock recovery's own init reads them, so they stay.
+             let mut props = if third_party { without(stock_props, &BUILD_VERSION) } else { stock_props.clone() };
++            // Deduplicate device identity properties before appending canonical
++            // defaults so Android init's first-write-wins rule never ignores our
++            // entries and every key is pre-allocated in /dev/__properties__.
++            if third_party && cfg.device.codename == "r9q2" {
++                props = without(&props, &DEVICE_ID_PROPS);
++                props.extend_from_slice(
++                    b"\nro.product.device=r9q\nro.build.product=r9q\nro.product.name=r9q\nro.product.system.device=r9q\nro.product.system_ext.device=r9q\nro.product.vendor.device=r9q\nro.product.odm.device=r9q\nro.product.product.device=r9q\n",
++                );
++            }
+             props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
+             // A recovery built on another phone's image carries that phone's
+             // model name, which its own init gives the USB port and the file
+-            // transfer; the phone's own model is set here, after it, where
+-            // the configuration names it.
++            // transfer; deduplicate and set the phone's own model cleanly.
+             if let Some(product) = &cfg.device.product {
+-                props.extend_from_slice(format!("\nro.product.model={product}\n").as_bytes());
++                props = without(&props, &MODEL_PROPS);
++                for key in MODEL_PROPS {
++                    props.extend_from_slice(format!("\n{key}={product}").as_bytes());
++                }
++                props.push(b'\n');
+             }
+             rd.replace(paths::PROP_DEFAULT, props)?;
+             // The USB port's product string is written from ro.product.name,
+@@ -357,6 +375,28 @@ fn partition_size(stock: &Path) -> Result<usize> {
+ /// fill in from the installed system once it has that mounted.
+ const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
+ 
++/// Device identity properties pre-allocated cleanly in `prop.default` for runtime r9q <-> r9q2 switching.
++const DEVICE_ID_PROPS: [&str; 8] = [
++    "ro.product.device",
++    "ro.build.product",
++    "ro.product.name",
++    "ro.product.system.device",
++    "ro.product.system_ext.device",
++    "ro.product.vendor.device",
++    "ro.product.odm.device",
++    "ro.product.product.device",
++];
++
++/// Model properties replaced when `device.product` is configured.
++const MODEL_PROPS: [&str; 6] = [
++    "ro.product.model",
++    "ro.product.system.model",
++    "ro.product.system_ext.model",
++    "ro.product.vendor.model",
++    "ro.product.odm.model",
++    "ro.product.product.model",
++];
++
+ /// The scheduling profiles a recovery's programs look up by name. A
+ /// recovery's cgroup setup mounts no controllers, so of all a system's
+ /// profiles do, only the timer slack applies here.
+diff --git a/crates/gorp-sys/src/lib.rs b/crates/gorp-sys/src/lib.rs
+index 5743a66..1eef67b 100644
+--- a/crates/gorp-sys/src/lib.rs
++++ b/crates/gorp-sys/src/lib.rs
+@@ -99,6 +99,244 @@ pub fn set_prop(name: &str, _value: &str) -> Result<()> {
+     bail!("this host has no property service to set {name}")
+ }
+ 
++/// Device identity properties updated together when toggling ZIP compatibility between `r9q` and `r9q2`.
++pub const DEVICE_ID_PROPS: [&str; 8] = [
++    "ro.product.device",
++    "ro.build.product",
++    "ro.product.name",
++    "ro.product.system.device",
++    "ro.product.system_ext.device",
++    "ro.product.vendor.device",
++    "ro.product.odm.device",
++    "ro.product.product.device",
++];
++
++/// Bionic `prop_info::kLongFlag` (bit 16): indicates an out-of-line long property (>= 92 bytes).
++const BIONIC_PROP_LONG_FLAG: u32 = 1 << 16;
++
++/// Compute the next even Bionic `prop_info::serial` encoding `val_len` in bits [31:24]
++/// while strictly keeping bit 16 (`kLongFlag`) cleared.
++fn next_bionic_serial(dirty_odd_serial: u32, val_len: usize) -> u32 {
++    let next_counter = dirty_odd_serial.wrapping_add(1) & 0x00fe_ffff;
++    ((val_len as u32) << 24) | next_counter
++}
++
++/// Switch runtime ZIP device identity properties between `r9q` (compatible) and `r9q2` (strict SM-G990B2).
++pub fn apply_device_identity(as_r9q2: bool) -> Result<()> {
++    let target = if as_r9q2 { "r9q2" } else { "r9q" };
++    for key in DEVICE_ID_PROPS {
++        override_ro_prop(key, target).with_context(|| format!("override {key}={target}"))?;
++    }
++    bump_properties_serial().ok();
++    Ok(())
++}
++
++#[cfg(target_os = "android")]
++struct MmapGuard {
++    ptr: *mut libc::c_void,
++    len: usize,
++    _file: File,
++}
++
++#[cfg(target_os = "android")]
++impl MmapGuard {
++    fn open_rw(path: &Path) -> Result<Self> {
++        let file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(path)
++            .with_context(|| format!("open {} read-write", path.display()))?;
++        let len = usize::try_from(file.metadata()?.len()).context("mmap length overflow")?;
++        if len == 0 {
++            bail!("{} is empty", path.display());
++        }
++        use std::os::fd::AsRawFd;
++        let ptr = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                len,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                file.as_raw_fd(),
++                0,
++            )
++        };
++        if ptr == libc::MAP_FAILED {
++            return Err(std::io::Error::last_os_error())
++                .with_context(|| format!("mmap {}", path.display()));
++        }
++        Ok(Self { ptr, len, _file: file })
++    }
++}
++
++#[cfg(target_os = "android")]
++impl Drop for MmapGuard {
++    fn drop(&mut self) {
++        unsafe {
++            libc::munmap(self.ptr, self.len);
++        }
++    }
++}
++
++#[cfg(target_os = "android")]
++fn find_mapping(addr: usize) -> Result<(String, usize)> {
++    let maps = std::fs::read_to_string("/proc/self/maps").context("read /proc/self/maps")?;
++    for line in maps.lines() {
++        let mut parts = line.split_whitespace();
++        let Some(range) = parts.next() else { continue };
++        let Some((s_hex, e_hex)) = range.split_once('-') else { continue };
++        let Ok(start) = usize::from_str_radix(s_hex, 16) else { continue };
++        let Ok(end) = usize::from_str_radix(e_hex, 16) else { continue };
++        if addr < start || addr >= end {
++            continue;
++        }
++        let _perms = parts.next();
++        let Some(off_hex) = parts.next() else { continue };
++        let Ok(file_off) = usize::from_str_radix(off_hex, 16) else { continue };
++        let _dev = parts.next();
++        let _inode = parts.next();
++        let Some(path) = parts.next() else { continue };
++        return Ok((path.to_string(), file_off + (addr - start)));
++    }
++    bail!("no /proc/self/maps entry covers {addr:#x}");
++}
++
++/// Atomically overwrite an already-allocated short (`< 92` bytes) Bionic property
++/// in `/dev/__properties__` using raw pointers, `AtomicU32`, `write_volatile`,
++/// and `FUTEX_WAKE`.
++#[cfg(target_os = "android")]
++pub fn override_ro_prop(name: &str, value: &str) -> Result<()> {
++    use std::ffi::CString;
++    use std::sync::atomic::{fence, AtomicU32, Ordering};
++
++    const PROP_VALUE_MAX: usize = 92;
++    let val_bytes = value.as_bytes();
++    if val_bytes.len() >= PROP_VALUE_MAX || val_bytes.contains(&0) {
++        bail!("property value {value:?} exceeds Bionic inline limit or contains NUL");
++    }
++    let key_c = CString::new(name)?;
++    let pi = unsafe { libc::__system_property_find(key_c.as_ptr()) };
++    if pi.is_null() {
++        return set_prop(name, value);
++    }
++
++    let (area_path, offset) = find_mapping(pi as usize)?;
++    if !area_path.starts_with("/dev/__properties__/") {
++        bail!("unexpected backing file {area_path} for {name}");
++    }
++    if (offset & 0x3) != 0 {
++        bail!("unaligned prop_info offset {offset:#x} for {name}");
++    }
++
++    let guard = MmapGuard::open_rw(Path::new(&area_path))?;
++    let name_bytes = key_c.as_bytes_with_nul();
++    let needed = offset
++        .checked_add(4 + PROP_VALUE_MAX + name_bytes.len())
++        .ok_or_else(|| anyhow!("offset overflow for {name}"))?;
++    if needed > guard.len {
++        bail!("prop_info bounds exceed {} ({needed} > {})", area_path, guard.len);
++    }
++
++    let base_ptr = guard.ptr.cast::<u8>();
++    // Verify Bionic prop_info ABI: key name sits at offset + 96 (serial[4] + value[92]).
++    let name_ptr = unsafe { base_ptr.add(offset + 4 + PROP_VALUE_MAX) };
++    for (i, &expected) in name_bytes.iter().enumerate() {
++        let actual = unsafe { core::ptr::read_volatile(name_ptr.add(i)) };
++        if actual != expected {
++            bail!("prop_info ABI mismatch at {area_path}+{offset:#x} for {name}");
++        }
++    }
++
++    let serial_ptr = unsafe { base_ptr.add(offset) }.cast::<u32>();
++    if !(serial_ptr as usize).is_multiple_of(core::mem::align_of::<AtomicU32>()) {
++        bail!("unaligned serial pointer for {name}");
++    }
++    let serial_atomic = unsafe { AtomicU32::from_ptr(serial_ptr) };
++    let cur_serial = serial_atomic.load(Ordering::Acquire);
++    if (cur_serial & BIONIC_PROP_LONG_FLAG) != 0 {
++        bail!("{name} uses Bionic kLongFlag allocation; refusing inline overwrite");
++    }
++
++    // 1. Mark dirty (odd serial)
++    let dirty_serial = serial_atomic.fetch_or(1, Ordering::SeqCst) | 1;
++    fence(Ordering::SeqCst);
++
++    // 2. Write value[92] via write_volatile (no &mut [u8] aliasing UB on MAP_SHARED)
++    let val_ptr = unsafe { base_ptr.add(offset + 4) };
++    for i in 0..PROP_VALUE_MAX {
++        let b = if i < val_bytes.len() { val_bytes[i] } else { 0 };
++        unsafe { core::ptr::write_volatile(val_ptr.add(i), b) };
++    }
++    fence(Ordering::SeqCst);
++
++    // 3. Publish new even serial with length in bits [31:24] and bit 16 cleared
++    let new_serial = next_bionic_serial(dirty_serial, val_bytes.len());
++    serial_atomic.store(new_serial, Ordering::SeqCst);
++    unsafe {
++        libc::syscall(libc::SYS_futex, serial_ptr as *const u32, libc::FUTEX_WAKE, i32::MAX);
++    }
++    Ok(())
++}
++
++#[cfg(not(target_os = "android"))]
++pub fn override_ro_prop(name: &str, value: &str) -> Result<()> {
++    if value.len() >= 92 || value.as_bytes().contains(&0) {
++        bail!("property value {value:?} exceeds Bionic inline limit or contains NUL");
++    }
++    let _ = name;
++    Ok(())
++}
++
++#[cfg(target_os = "android")]
++fn bump_properties_serial() -> Result<()> {
++    use std::sync::atomic::{AtomicU32, Ordering};
++    let guard = MmapGuard::open_rw(Path::new("/dev/__properties__/properties_serial"))?;
++    if guard.len < 4 {
++        bail!("properties_serial area too small");
++    }
++    let serial_ptr = guard.ptr.cast::<u32>();
++    if !(serial_ptr as usize).is_multiple_of(core::mem::align_of::<AtomicU32>()) {
++        bail!("unaligned properties_serial pointer");
++    }
++    let serial_atomic = unsafe { AtomicU32::from_ptr(serial_ptr) };
++    serial_atomic.fetch_add(1, Ordering::SeqCst);
++    unsafe {
++        libc::syscall(libc::SYS_futex, serial_ptr as *const u32, libc::FUTEX_WAKE, i32::MAX);
++    }
++    Ok(())
++}
++
++#[cfg(not(target_os = "android"))]
++fn bump_properties_serial() -> Result<()> {
++    Ok(())
++}
++
++#[cfg(test)]
++mod r9q2_prop_tests {
++    use super::*;
++
++    #[test]
++    fn next_bionic_serial_encodes_len_and_clears_long_flag() {
++        let s = next_bionic_serial(0x0300_0001, 4);
++        assert_eq!(s >> 24, 4);
++        assert_eq!(s & 1, 0, "published serial must be even");
++        assert_eq!(s & BIONIC_PROP_LONG_FLAG, 0, "kLongFlag must stay cleared");
++
++        // Wrapping across bit 16 boundary must never set kLongFlag (0x0001_0000).
++        let wrapped = next_bionic_serial(0x0000_ffff, 3);
++        assert_eq!(wrapped >> 24, 3);
++        assert_eq!(wrapped & 1, 0);
++        assert_eq!(wrapped & BIONIC_PROP_LONG_FLAG, 0);
++    }
++
++    #[test]
++    fn override_ro_prop_rejects_oversized_or_nul_values() {
++        assert!(override_ro_prop("ro.product.device", &"a".repeat(92)).is_err());
++        assert!(override_ro_prop("ro.product.device", "r9q\0").is_err());
++        assert!(override_ro_prop("ro.product.device", "r9q2").is_ok());
++    }
++}
++
+ /// Wait until property `name` reads `value`, for at most `timeout`: init
+ /// sets some properties only once it has done what another one asked of
+ /// it.
+diff --git a/crates/gorp-ui/src/app/act.rs b/crates/gorp-ui/src/app/act.rs
+index 6b657a9..36b1d9b 100644
+--- a/crates/gorp-ui/src/app/act.rs
++++ b/crates/gorp-ui/src/app/act.rs
+@@ -96,6 +96,7 @@ impl App {
+                 let on = match switch {
+                     Switch::Vibrate => &mut self.state.vibrate,
+                     Switch::FileTransfer => &mut self.state.file_transfer,
++                    Switch::DeviceIdR9q2 => &mut self.state.id_as_r9q2,
+                     Switch::Speed => &mut self.state.status_speed,
+                     Switch::Temp => &mut self.state.status_temp,
+                     Switch::Lock => &mut self.state.status_lock,
+@@ -121,6 +122,9 @@ impl App {
+                 if switch == Switch::FileTransfer {
+                     return vec![Effect::FileTransfer(now_on)];
+                 }
++                if switch == Switch::DeviceIdR9q2 {
++                    return vec![Effect::DeviceIdentity(now_on)];
++                }
+             }
+             // Setting the date or the time by hand sets the clock, which
+             // the pages then tell as they did.
+diff --git a/crates/gorp-ui/src/app/mod.rs b/crates/gorp-ui/src/app/mod.rs
+index b87491b..1d906bd 100644
+--- a/crates/gorp-ui/src/app/mod.rs
++++ b/crates/gorp-ui/src/app/mod.rs
+@@ -450,6 +450,8 @@ pub enum Effect {
+     Screenshot { storage: bool },
+     /// Offer internal storage to a computer over USB, or stop.
+     FileTransfer(bool),
++    /// Update `ro.product.*device` runtime properties between `r9q` (false) and `r9q2` (true).
++    DeviceIdentity(bool),
+     /// Start receiving a package over USB.
+     Sideload,
+     /// Start installing the file at this path from the top of a place,
+diff --git a/crates/gorp-ui/src/app/prefs.rs b/crates/gorp-ui/src/app/prefs.rs
+index 37426a1..fa4c903 100644
+--- a/crates/gorp-ui/src/app/prefs.rs
++++ b/crates/gorp-ui/src/app/prefs.rs
+@@ -16,6 +16,8 @@ pub enum Switch {
+     Vibrate,
+     /// Offer internal storage to a computer over USB.
+     FileTransfer,
++    /// Present `r9q2` instead of `r9q` for strict SM-G990B2 flashable ZIP assertions.
++    DeviceIdR9q2,
+     /// Show how fast data goes over the network joined, in the status bar.
+     Speed,
+     /// Show the battery's temperature in the status bar.
+@@ -114,6 +116,21 @@ mod tests {
+         assert!(!app.state.file_transfer, "the switch shows how it stands");
+     }
+ 
++    #[test]
++    fn the_device_id_switch_toggles_r9q_and_r9q2() {
++        let (f, i) = (fonts(), info());
++        let mut app = App::new(Screen::Settings, W, H, PPD);
++        assert!(!app.state.id_as_r9q2, "defaults to r9q compatible mode");
++        let (_, y) = spot(&mut app, &f, &i, Action::Toggle(Switch::DeviceIdR9q2));
++        if y > H as f32 * 0.9 {
++            scroll_to(&mut app, &f, y - H as f32 * 0.8, 0);
++        }
++        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::DeviceIdR9q2), 2000), [Effect::DeviceIdentity(true)]);
++        assert!(app.state.id_as_r9q2);
++        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::DeviceIdR9q2), 3000), [Effect::DeviceIdentity(false)]);
++        assert!(!app.state.id_as_r9q2);
++    }
++
+     #[test]
+     fn theme_previews_switch_the_theme() {
+         let (f, i) = (fonts(), info());
+diff --git a/crates/gorp-ui/src/app/scroll.rs b/crates/gorp-ui/src/app/scroll.rs
+index 070f16d..ee2d67a 100644
+--- a/crates/gorp-ui/src/app/scroll.rs
++++ b/crates/gorp-ui/src/app/scroll.rs
+@@ -334,7 +334,7 @@ mod tests {
+         app.frame(&f, &i);
+         // A flick short enough that the page does not reach its end under
+         // the finger: the glide runs into it, as a fling does.
+-        let lift = flick(&mut app, &f, 1000, 26.0);
++        let lift = flick(&mut app, &f, 1000, 42.0);
+         let m = app.theme().m;
+         let (mut furthest, mut back) = (0.0f32, None);
+         for ms in (8..2000).step_by(8) {
+diff --git a/crates/gorp-ui/src/app/state.rs b/crates/gorp-ui/src/app/state.rs
+index 83d4376..fd1bf2d 100644
+--- a/crates/gorp-ui/src/app/state.rs
++++ b/crates/gorp-ui/src/app/state.rs
+@@ -72,6 +72,8 @@ pub struct State {
+     pub vibration: f32,
+     /// A computer connected over USB is offered internal storage.
+     pub file_transfer: bool,
++    /// Present `r9q2` instead of `r9q` in `ro.product.*device` for strict SM-G990B2 ZIP installers.
++    pub id_as_r9q2: bool,
+     pub reboot: usize,
+     /// What the wipe page has chosen, by place in [`WIPES`].
+     pub wipe: [bool; WIPES.len()],
+@@ -236,6 +238,7 @@ impl Default for State {
+             vibrate: true,
+             vibration: SLIDER_START,
+             file_transfer: true,
++            id_as_r9q2: false,
+             reboot: 0,
+             wipe: [false; WIPES.len()],
+             cache_partition: false,
+diff --git a/crates/gorp-ui/src/pages.rs b/crates/gorp-ui/src/pages.rs
+index 74b74e4..5e8b2ad 100644
+--- a/crates/gorp-ui/src/pages.rs
++++ b/crates/gorp-ui/src/pages.rs
+@@ -371,7 +371,26 @@ pub fn settings(cx: &Ctx) -> Frame {
+         Row::new(l.pick(DATE_TIME)),
+     ]);
+     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::DateTime)]));
+-    y = widgets::section(&mut c, t, f, general.bottom, "USB");
++    y = widgets::section(&mut c, t, f, general.bottom, l.pick(["兼容性", "相容性", "Compatibility"]));
++    let id_sub = if s.id_as_r9q2 {
++        l.pick(["当前：r9q2（严格 SM-G990B2 刷机包）", "目前：r9q2（嚴格 SM-G990B2 刷機包）", "Active: r9q2 (strict SM-G990B2 packages)"])
++    } else {
++        l.pick(["当前：r9q（兼容 TWRP / LineageOS）", "目前：r9q（相容 TWRP / LineageOS）", "Active: r9q (TWRP / LineageOS compatible)"])
++    };
++    let compat = widgets::list(&mut c, t, f, y, &[
++        Row::new(l.pick(["刷机包机型标识 (r9q2)", "刷機包機型識別 (r9q2)", "ZIP Device ID (r9q2)"]))
++            .subtitle(id_sub)
++            .sub_tint(t.pal.sub_value)
++            .trail(Trail::Switch(s.id_as_r9q2)),
++    ]);
++    out.extend(hits(&compat.rows, &[Action::Toggle(Switch::DeviceIdR9q2)]));
++    let compat_note = l.pick([
++        "即时切换 ro.product.device，无需重启恢复模式；格式化 metadata 后会恢复默认 r9q。",
++        "即時切換 ro.product.device，無需重啟恢復模式；格式化 metadata 後會恢復預設 r9q。",
++        "Switches ro.product.device live without rebooting recovery; formatting /metadata resets to r9q.",
++    ]);
++    y = widgets::footnote(&mut c, t, f, compat.bottom, compat_note);
++    y = widgets::section(&mut c, t, f, y, "USB");
+     let usb = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(["文件传输", "檔案傳輸", "File transfer"])).trail(Trail::Switch(s.file_transfer))]);
+     out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+     let note = l.pick([
+diff --git a/crates/gorp-ui/src/settings.rs b/crates/gorp-ui/src/settings.rs
+index bc7b6fa..389a16d 100644
+--- a/crates/gorp-ui/src/settings.rs
++++ b/crates/gorp-ui/src/settings.rs
+@@ -59,6 +59,8 @@ pub struct Settings {
+     pub vibration: f32,
+     /// A computer connected over USB is offered internal storage.
+     pub file_transfer: bool,
++    /// Present `r9q2` instead of `r9q` in `ro.product.*device` for strict SM-G990B2 ZIP installers.
++    pub id_as_r9q2: bool,
+     /// The status bar shows how fast data goes over the network joined.
+     pub status_speed: bool,
+     /// The status bar shows the battery's temperature.
+@@ -211,6 +213,7 @@ impl Settings {
+             vibrate: state.vibrate,
+             vibration: state.vibration,
+             file_transfer: state.file_transfer,
++            id_as_r9q2: state.id_as_r9q2,
+             status_speed: state.status_speed,
+             status_temp: state.status_temp,
+             temp_fahrenheit: state.temp_fahrenheit,
+@@ -287,6 +290,7 @@ impl Settings {
+             state.vibration = self.vibration;
+         }
+         state.file_transfer = self.file_transfer;
++        state.id_as_r9q2 = self.id_as_r9q2;
+         state.status_speed = self.status_speed;
+         state.status_temp = self.status_temp;
+         state.temp_fahrenheit = self.temp_fahrenheit;
+diff --git a/crates/gorp/src/ui.rs b/crates/gorp/src/ui.rs
+index 960ec8f..304e3f9 100644
+--- a/crates/gorp/src/ui.rs
++++ b/crates/gorp/src/ui.rs
+@@ -1289,6 +1289,13 @@ impl<'a> Pages<'a> {
+         let locale = request.locale.as_deref().or(cfg.device.lang.as_deref()).or(info.locale.as_deref());
+         let named = locale.map(Lang::for_locale).transpose()?;
+         app.take_settings(kept.settings(), named);
++        if app.state.id_as_r9q2 {
++            if let Err(e) = gorp_sys::apply_device_identity(true) {
++                gorp_sys::kmsg(&format!("restore device identity r9q2 failed: {e:#}")).ok();
++            } else {
++                gorp_sys::kmsg("restored ZIP device identity: r9q2").ok();
++            }
++        }
+         let keeper = Keeper::new(&kept);
+         gorp_sys::kmsg(&format!(
+             "the pages speak {:?}, {}, and the locale named is {}",
+@@ -2513,6 +2520,18 @@ impl Pages<'_> {
+             }
+             Effect::EnterRecovery => self.enter_recovery()?,
+             Effect::FileTransfer(on) => self.file_transfer(on, now)?,
++            Effect::DeviceIdentity(on) => {
++                if let Err(e) = gorp_sys::apply_device_identity(on) {
++                    gorp_sys::kmsg(&format!("device identity switch failed: {e:#}")).ok();
++                    self.app.report(&format!("ID switch failed: {e:#}"), now);
++                } else {
++                    let mode = if on { "r9q2" } else { "r9q" };
++                    gorp_sys::kmsg(&format!("switched ZIP device identity to {mode}")).ok();
++                    if let Err(e) = settings::write(&self.app.settings()) {
++                        gorp_sys::kmsg(&format!("immediate settings save failed: {e:#}")).ok();
++                    }
++                }
++            }
+         }
+         Ok(Vec::new())
+     }
