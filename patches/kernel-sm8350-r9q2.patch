@@ -1,0 +1,53 @@
+diff --git a/init/main.c b/init/main.c
+index fe48e4996..43a044339 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -1222,7 +1222,8 @@ static int __ref kernel_init(void *unused)
+ 	async_synchronize_full();
+ 	kprobe_free_init_mem();
+ 	ftrace_free_init_mem();
+-	free_initmem();
++	/* Skipped on SM-G990B2 (r9q2) recovery kernel to avoid __init UAF in vendor drivers */
++	/* free_initmem(); */
+ 	mark_readonly();
+ 
+ 	/*
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index b14945aca..5df7034ba 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -117,9 +117,8 @@ static int selinux_enforcing_boot;
+ 
+ static int __init enforcing_setup(char *str)
+ {
+-	unsigned long enforcing;
+-	if (!kstrtoul(str, 0, &enforcing))
+-		selinux_enforcing_boot = enforcing ? 1 : 0;
++	/* GORP recovery-only kernel: always boot permissive */
++	selinux_enforcing_boot = 0;
+ 	return 1;
+ }
+ __setup("enforcing=", enforcing_setup);
+@@ -7205,7 +7204,7 @@ static __init int selinux_init(void)
+ 	pr_info("SELinux:  Initializing.\n");
+ 
+ 	memset(&selinux_state, 0, sizeof(selinux_state));
+-	enforcing_set(&selinux_state, selinux_enforcing_boot);
++	enforcing_set(&selinux_state, false);
+ 	selinux_state.checkreqprot = selinux_checkreqprot_boot;
+ 	selinux_ss_init(&selinux_state.ss);
+ 	selinux_avc_init(&selinux_state.avc);
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index 9f688c5cb..316c6ccb6 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -156,7 +156,8 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 	if (sscanf(page, "%d", &new_value) != 1)
+ 		goto out;
+ 
+-	new_value = !!new_value;
++	/* GORP recovery-only kernel: never allow switching to enforcing */
++	new_value = 0;
+ 
+ 	old_value = enforcing_enabled(state);
+ 	if (new_value != old_value) {
