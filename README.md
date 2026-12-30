@@ -84,6 +84,7 @@ git -C src/kernel checkout 712600e7926dd27579a2635069fda37956a76cdd
 # 2. Apply patches & device config
 git -C src/gorp-recovery apply ../../patches/gorp-recovery-r9q2.patch
 cp devices/r9q2.toml src/gorp-recovery/devices/r9q2.toml
+cp src/gorp-recovery/resources/devices/r9q.png src/gorp-recovery/resources/devices/r9q2.png
 git -C src/kernel apply ../../patches/kernel-sm8350-r9q2.patch
 cp configs/init.recovery.usb.r9q2.rc init.recovery.usb.r9q2.rc
 
@@ -101,10 +102,12 @@ cp configs/init.recovery.usb.r9q2.rc init.recovery.usb.r9q2.rc
 
 ## Credits
 
-- **[yanzihan](https://github.com/yanzihan)** — creator of [GORP](https://github.com/yanzihan/gorp-recovery)
+- **[yanzihan](https://github.com/yanzihan)** — creator of [GORP](https://github.com/yanzihan/gorp-recovery) and the `r9q` base ramdisk image
 - **[Kirk Lin](https://github.com/kirklin)** — creator of [Skyward](https://github.com/kirklin/skyward)
 - **[cristeavictor](https://github.com/cristeavictor)** & **[samsung-sm8350](https://github.com/samsung-sm8350)** — SM8350 kernel sources
 - **[RaikaShinohara](https://github.com/RaikaShinohara)** — `r9q2` kernel notes (`free_initmem()`, `CRYPTO_FIPS`)
+- **Samsung** — published GPL kernel source releases
+- **Fonts:** [Inter](https://rsms.me/inter/), [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC) (SIL OFL), and Kirk Mono (bundled upstream in GORP)
 - Ported & tested on `SM-G990B2` (`r9q2`) by **Kuba** (`kubaklawiatura`)
 
 ## License
